@@ -1,0 +1,25 @@
+{
+  "//": "Type-checks the admin-users Edge Function with Node's TypeScript. The Deno 'npm:' import is mapped to the app's installed @supabase/supabase-js (same version).",
+  "compilerOptions": {
+    "target": "ES2022",
+    "module": "ESNext",
+    "moduleResolution": "bundler",
+    "lib": ["ES2022", "DOM", "DOM.Iterable"],
+    "strict": true,
+    "noUnusedLocals": true,
+    "noUnusedParameters": true,
+    "noEmit": true,
+    "allowImportingTsExtensions": true,
+    "skipLibCheck": true,
+    "types": [],
+    "baseUrl": "../../..",
+    "paths": {
+      "npm:@supabase/supabase-js@2.109.0": ["node_modules/@supabase/supabase-js"]
+    }
+  },
+  "files": [
+    "../../functions/admin-users/handler.ts",
+    "../../functions/admin-users/index.ts",
+    "./deno-shim.d.ts"
+  ]
+}

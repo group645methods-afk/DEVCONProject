@@ -9,12 +9,20 @@ export function withPlaceholder(options: SelectOption[], label = SELECT_PLACEHOL
   return [{ value: '', label }, ...options];
 }
 
-/** Chapters from the API as select options. */
-export function useChapterOptions(): SelectOption[] {
+/** Chapters visible to the caller as select options (active first; archived marked). */
+export function useChapterOptions({ includeArchived = false } = {}): SelectOption[] {
   const { chapters } = useAdminStore();
-  return useMemo(() => chapters.map((c) => ({ value: c.id, label: c.name })), [chapters]);
+  return useMemo(
+    () =>
+      chapters
+        .filter((c) => includeArchived || c.status === 'active')
+        .map((c) => ({ value: c.id, label: c.status === 'archived' ? `${c.name} (archived)` : c.name })),
+    [chapters, includeArchived],
+  );
 }
 
-/** '' ↔ null conversion for optional chapter assignment. */
-export const toChapterId = (value: string): string | null => value || null;
-export const fromChapterId = (id: string | null): string => id ?? '';
+/** Roles that can be assigned to an account (excludes "pending"). */
+export function useAssignableRoleOptions(): SelectOption[] {
+  const { roles } = useAdminStore();
+  return useMemo(() => roles.filter((r) => r.assignable).map((r) => ({ value: r.role, label: r.label })), [roles]);
+}

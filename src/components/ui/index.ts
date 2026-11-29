@@ -5,3 +5,4 @@ export { TextInput, TextArea, Select, SearchInput, FormField, type SelectOption 
 export { Modal, ConfirmDialog, Drawer } from './Overlay';
 export { PageHeader, Avatar, ProgressBar, Toggle, Tabs, Pagination, EmptyState, type TabItem } from './Misc';
 export { ToastProvider, useToast } from './Toast';
+export { NoAccess, LoadError, Spinner, ReasonDialog } from './Feedback';

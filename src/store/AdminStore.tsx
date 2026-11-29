@@ -1,140 +1,106 @@
 import { createContext, useCallback, useContext, useEffect, useMemo, useState, type ReactNode } from 'react';
-import { api, emptyLookups } from '@/services/api';
-import { useToast } from '@/components/ui';
-import type {
-  Camp,
-  CampTask,
-  Chapter,
-  Lesson,
-  LessonAction,
-  Lookups,
-  NewMemberInput,
-  OverviewStats,
-  Session,
-  SystemSettings,
-  User,
-  UserInput,
-} from '@/types';
+import { usersService } from '@/services/users';
+import { chaptersService } from '@/services/chapters';
+import { errorMessage, isSchemaMissing } from '@/services/db';
+import { useAuth } from './AuthStore';
+import type { Chapter, Lookups, Option, RoleInfo, Tone, User } from '@/types';
+import { ADMIN_STATUSES } from '@/types';
+import { humanize } from '@/utils';
 
 /**
- * Central data store.
+ * Shared reference data for every page: roles, users, chapters and the option
+ * lists used by dropdowns, filters and badges. Module pages load their own
+ * records (events, lessons, reports…) through the services.
  *
- * Loads everything through `services/api.ts` and exposes actions.
- * Each action calls the API, then reloads data so the UI reflects the server.
+ * Option values are the values allowed by the database constraints; labels and
+ * badge tones are presentation only.
  */
 
-export const EMPTY_SETTINGS: SystemSettings = {
-  allowSelfRegistration: false,
-  requireApprovalForNewAccounts: false,
-  enableAiDeckDrafting: false,
-  allowInteractiveHtmlExport: false,
+const opts = (values: string[], tones: Partial<Record<string, Tone>> = {}, labels: Partial<Record<string, string>> = {}): Option[] =>
+  values.map((v) => ({ value: v, label: labels[v] ?? humanize(v), tone: tones[v] }));
+
+const STATIC_LOOKUPS: Omit<Lookups, 'roles'> = {
+  userStatuses: opts([...ADMIN_STATUSES], { active: 'green', pending: 'amber', disabled: 'gray' }),
+  chapterStatuses: opts(['active', 'archived'], { active: 'green', archived: 'gray' }),
+  eventStatuses: opts(['draft', 'published', 'archived'], { draft: 'amber', published: 'green', archived: 'gray' }),
+  eventCategories: opts(['camp', 'workshop', 'competition', 'meetup', 'webinar', 'other']),
+  eventLevels: opts(['beginner', 'intermediate', 'advanced', 'all'], {}, { all: 'All levels' }),
+  registrationStatuses: opts(['pending', 'confirmed', 'waitlisted', 'cancelled'], { pending: 'amber', confirmed: 'green', waitlisted: 'blue', cancelled: 'gray' }),
+  attendanceStatuses: opts(['present', 'late', 'absent', 'excused'], { present: 'green', late: 'amber', absent: 'orange', excused: 'gray' }),
+  readinessStatuses: opts(['not_started', 'in_progress', 'ready', 'blocked'], { not_started: 'gray', in_progress: 'amber', ready: 'green', blocked: 'orange' }),
+  taskStatuses: opts(['not_started', 'in_progress', 'done', 'blocked'], { not_started: 'gray', in_progress: 'amber', done: 'green', blocked: 'orange' }),
+  lessonStatuses: opts(['draft', 'in_review', 'published', 'archived'], { draft: 'gray', in_review: 'amber', published: 'green', archived: 'gray' }, { in_review: 'In Review' }),
+  lessonLevels: opts(['beginner', 'intermediate', 'advanced']),
+  announcementStatuses: opts(['draft', 'published', 'archived'], { draft: 'amber', published: 'green', archived: 'gray' }),
 };
 
-interface AdminData {
-  session: Session | null;
+const ROLE_TONES: Partial<Record<string, Tone>> = { super_admin: 'purple', chapter_head: 'blue', pending: 'amber' };
+
+interface AdminStore {
   lookups: Lookups;
-  overview: OverviewStats | null;
+  roles: RoleInfo[];
   users: User[];
   chapters: Chapter[];
-  camps: Camp[];
-  lessons: Lesson[];
-  settings: SystemSettings;
-}
-
-const EMPTY_DATA: AdminData = {
-  session: null,
-  lookups: emptyLookups(),
-  overview: null,
-  users: [],
-  chapters: [],
-  camps: [],
-  lessons: [],
-  settings: EMPTY_SETTINGS,
-};
-
-interface AdminStore extends AdminData {
   loading: boolean;
   error: string | null;
   reload: () => Promise<void>;
-  createUser: (input: UserInput) => Promise<boolean>;
-  updateUser: (id: string, patch: Partial<UserInput>) => Promise<boolean>;
-  deleteUser: (id: string) => Promise<boolean>;
-  sendPasswordReset: (id: string) => Promise<boolean>;
-  addChapterMember: (chapterId: string, input: NewMemberInput) => Promise<boolean>;
-  updateCampTask: (campId: string, taskId: string, patch: Partial<Omit<CampTask, 'id'>>) => Promise<boolean>;
-  setLaneOwner: (campId: string, laneId: string, userId: string | null) => Promise<boolean>;
-  lessonAction: (id: string, action: LessonAction) => Promise<boolean>;
-  saveSettings: (settings: SystemSettings) => Promise<boolean>;
+  reloadUsers: () => Promise<void>;
+  reloadChapters: () => Promise<void>;
 }
 
 const AdminStoreContext = createContext<AdminStore | null>(null);
 
-const errorMessage = (e: unknown) => (e instanceof Error ? e.message : 'Something went wrong.');
-
 export function AdminStoreProvider({ children }: { children: ReactNode }) {
-  const notify = useToast();
-  const [data, setData] = useState<AdminData>(EMPTY_DATA);
+  const { can } = useAuth();
+  const [roles, setRoles] = useState<RoleInfo[]>([]);
+  const [users, setUsers] = useState<User[]>([]);
+  const [chapters, setChapters] = useState<Chapter[]>([]);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
+  const canViewChapters = can('chapters.view');
+
+  const reloadUsers = useCallback(async () => {
+    setUsers(await usersService.list());
+  }, []);
+
+  const reloadChapters = useCallback(async () => {
+    if (!canViewChapters) return setChapters([]);
+    try {
+      setChapters(await chaptersService.list());
+    } catch (e) {
+      if (!isSchemaMissing(e)) throw e;
+      setChapters([]);
+    }
+  }, [canViewChapters]);
 
   const reload = useCallback(async () => {
     setLoading(true);
     try {
-      const [session, lookups, overview, users, chapters, camps, lessons, settings] = await Promise.all([
-        api.getSession(),
-        api.getLookups(),
-        api.getOverview(),
-        api.getUsers(),
-        api.getChapters(),
-        api.getCamps(),
-        api.getLessons(),
-        api.getSettings(),
-      ]);
-      setData({ session, lookups, overview, users, chapters, camps, lessons, settings: settings ?? EMPTY_SETTINGS });
+      const [r] = await Promise.all([usersService.roles(), reloadUsers(), reloadChapters()]);
+      setRoles(r);
       setError(null);
     } catch (e) {
       setError(errorMessage(e));
     } finally {
       setLoading(false);
     }
-  }, []);
+  }, [reloadUsers, reloadChapters]);
 
   useEffect(() => {
     void reload();
   }, [reload]);
 
-  /** Run an API mutation, then reload. Shows an error toast on failure. */
-  const run = useCallback(
-    async (fn: () => Promise<void>): Promise<boolean> => {
-      try {
-        await fn();
-        await reload();
-        return true;
-      } catch (e) {
-        notify(errorMessage(e), 'error');
-        return false;
-      }
-    },
-    [notify, reload],
+  const lookups = useMemo<Lookups>(
+    () => ({
+      ...STATIC_LOOKUPS,
+      roles: roles.map((r) => ({ value: r.role, label: r.label, tone: ROLE_TONES[r.role] })),
+    }),
+    [roles],
   );
 
   const value = useMemo<AdminStore>(
-    () => ({
-      ...data,
-      loading,
-      error,
-      reload,
-      createUser: (input) => run(() => api.createUser(input)),
-      updateUser: (id, patch) => run(() => api.updateUser(id, patch)),
-      deleteUser: (id) => run(() => api.deleteUser(id)),
-      sendPasswordReset: (id) => run(() => api.sendPasswordReset(id)),
-      addChapterMember: (chapterId, input) => run(() => api.addChapterMember(chapterId, input)),
-      updateCampTask: (campId, taskId, patch) => run(() => api.updateCampTask(campId, taskId, patch)),
-      setLaneOwner: (campId, laneId, userId) => run(() => api.setLaneOwner(campId, laneId, userId)),
-      lessonAction: (id, action) => run(() => api.lessonAction(id, action)),
-      saveSettings: (settings) => run(() => api.saveSettings(settings)),
-    }),
-    [data, loading, error, reload, run],
+    () => ({ lookups, roles, users, chapters, loading, error, reload, reloadUsers, reloadChapters }),
+    [lookups, roles, users, chapters, loading, error, reload, reloadUsers, reloadChapters],
   );
 
   return <AdminStoreContext.Provider value={value}>{children}</AdminStoreContext.Provider>;

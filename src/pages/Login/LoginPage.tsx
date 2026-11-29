@@ -1,20 +1,17 @@
-import { useState, type FormEvent, type ReactNode } from 'react';
-import { AlertCircle, ArrowLeft, CheckCircle2, Eye, EyeOff, Lock, Mail } from 'lucide-react';
-import { api } from '@/services/api';
+import { useEffect, useRef, useState, type FormEvent, type ReactNode } from 'react';
+import { AlertCircle, ArrowLeft, CheckCircle2, Eye, EyeOff, Lock, Mail, User } from 'lucide-react';
+import { authService } from '@/services/auth';
+import { initialAuthUrlError } from '@/services/supabase';
+import { useAuth } from '@/store/AuthStore';
 import { BrandDots, LOGO_SRC } from '@/components/layout/Logo';
 import { cn, isValidEmail } from '@/utils';
 
-interface LoginPageProps {
-  /** Called after the API accepts the credentials. */
-  onLoginSuccess: () => void;
-}
-
-type View = 'login' | 'forgot';
+const MIN_PASSWORD_LENGTH = 8;
 
 const errorMessage = (e: unknown) => (e instanceof Error ? e.message : 'Something went wrong. Please try again.');
 
-export default function LoginPage({ onLoginSuccess }: LoginPageProps) {
-  const [view, setView] = useState<View>('login');
+export default function LoginPage() {
+  const [showForgot, setShowForgot] = useState(false);
 
   return (
     <div className="flex min-h-screen bg-white">
@@ -34,10 +31,10 @@ export default function LoginPage({ onLoginSuccess }: LoginPageProps) {
             </div>
           </div>
 
-          {view === 'login' ? (
-            <LoginForm onSuccess={onLoginSuccess} onForgot={() => setView('forgot')} />
+          {showForgot ? (
+            <ForgotPasswordForm onBack={() => setShowForgot(false)} />
           ) : (
-            <ForgotPasswordForm onBack={() => setView('login')} />
+            <AuthForm onForgot={() => setShowForgot(true)} />
           )}
         </div>
       </main>
@@ -97,7 +94,7 @@ function BrandPanel() {
 function Feature({ color, children }: { color: string; children: ReactNode }) {
   return (
     <li className="flex items-center gap-3 text-sm text-zinc-300">
-      <span className={cn('flex h-6 w-6 items-center justify-center rounded-md bg-white/5 ring-1 ring-white/10')}>
+      <span className="flex h-6 w-6 items-center justify-center rounded-md bg-white/5 ring-1 ring-white/10">
         <span className={cn('h-2 w-2 rounded-full', color)} />
       </span>
       {children}
@@ -110,6 +107,8 @@ function Feature({ color, children }: { color: string; children: ReactNode }) {
 const inputClass =
   'block h-12 w-full rounded-xl border border-gray-300 bg-white pl-11 pr-4 text-sm text-gray-900 placeholder:text-gray-400 shadow-sm transition ' +
   'focus:border-purple-500 focus:outline-none focus:ring-4 focus:ring-purple-500/15';
+
+const invalidClass = 'border-red-400 focus:border-red-500 focus:ring-red-500/15';
 
 function Field({ id, label, icon: Icon, error, trailing, children }: { id: string; label: ReactNode; icon: typeof Mail; error?: string; trailing?: ReactNode; children: ReactNode }) {
   return (
@@ -164,32 +163,186 @@ function PrimaryButton({ loading, children }: { loading: boolean; children: Reac
   );
 }
 
-// ---- Login form ---------------------------------------------------------------
+/** Password input with show/hide button. Render inside a <Field>. */
+function PasswordInput({
+  id,
+  value,
+  onChange,
+  invalid,
+  autoComplete,
+  placeholder = 'Enter password...',
+}: {
+  id: string;
+  value: string;
+  onChange: (value: string) => void;
+  invalid?: boolean;
+  autoComplete: 'current-password' | 'new-password';
+  placeholder?: string;
+}) {
+  const [visible, setVisible] = useState(false);
+  return (
+    <>
+      <input
+        id={id}
+        type={visible ? 'text' : 'password'}
+        autoComplete={autoComplete}
+        value={value}
+        onChange={(e) => onChange(e.target.value)}
+        placeholder={placeholder}
+        aria-invalid={invalid || undefined}
+        className={cn(inputClass, 'pr-12', invalid && invalidClass)}
+      />
+      <button
+        type="button"
+        onClick={() => setVisible((s) => !s)}
+        className="absolute right-3 top-1/2 -translate-y-1/2 rounded-lg p-1.5 text-gray-400 hover:bg-gray-100 hover:text-gray-600"
+        aria-label={visible ? 'Hide password' : 'Show password'}
+      >
+        {visible ? <EyeOff className="h-4 w-4" /> : <Eye className="h-4 w-4" />}
+      </button>
+    </>
+  );
+}
 
-function LoginForm({ onSuccess, onForgot }: { onSuccess: () => void; onForgot: () => void }) {
+/**
+ * Smoothly expands/collapses register-only fields (animated grid-rows height + fade).
+ * Collapsed content is made `inert` so it can't be focused or submitted by keyboard.
+ */
+function Collapse({ open, position, children }: { open: boolean; position: 'above' | 'below'; children: ReactNode }) {
+  const ref = useRef<HTMLDivElement>(null);
+  useEffect(() => {
+    ref.current?.toggleAttribute('inert', !open);
+  }, [open]);
+
+  return (
+    <div
+      ref={ref}
+      aria-hidden={!open}
+      className={cn(
+        'grid transition-[grid-template-rows,opacity] duration-300 ease-out motion-reduce:transition-none',
+        open ? 'grid-rows-[1fr] opacity-100' : 'grid-rows-[0fr] opacity-0',
+      )}
+    >
+      {/* -mx-1/px-1 and the 4px vertical pad keep focus rings from being clipped */}
+      <div className="-mx-1 min-h-0 overflow-hidden">
+        {/* Padding (not margins) carries the gap to neighbouring fields, so a collapsed block takes zero space */}
+        <div className={cn('space-y-5 px-1', position === 'above' ? 'pb-5 pt-1' : 'pb-1 pt-5')}>{children}</div>
+      </div>
+    </div>
+  );
+}
+
+// ---- Login / Register form ----------------------------------------------------
+
+const COPY = {
+  login: {
+    title: 'Welcome Back',
+    subtitle: 'Sign in to your admin account.',
+    submit: 'Log In',
+    switchPrompt: "Don't have an account?",
+    switchAction: 'Sign up here',
+  },
+  register: {
+    title: 'Create an Admin Account',
+    subtitle: 'Register to manage LeadCode.',
+    submit: 'Create Account',
+    switchPrompt: 'Already have an account?',
+    switchAction: 'Log in here',
+  },
+} as const;
+
+type FieldErrors = Partial<Record<'name' | 'email' | 'password' | 'confirmPassword', string>>;
+
+function AuthForm({ onForgot }: { onForgot: () => void }) {
+  const { signIn, signUp } = useAuth();
+  const [isLoginMode, setIsLoginMode] = useState(true);
+
+  const [fullName, setFullName] = useState('');
   const [email, setEmail] = useState('');
   const [password, setPassword] = useState('');
-  const [showPassword, setShowPassword] = useState(false);
-  const [errors, setErrors] = useState<{ email?: string; password?: string }>({});
-  const [formError, setFormError] = useState<string | null>(null);
-  const [loading, setLoading] = useState(false);
+  const [confirmPassword, setConfirmPassword] = useState('');
 
-  const submit = async (e: FormEvent) => {
-    e.preventDefault();
-    const next: typeof errors = {};
+  const [errors, setErrors] = useState<FieldErrors>({});
+  // An expired/invalid email-confirmation link lands here with the error in the URL.
+  const [formError, setFormError] = useState<string | null>(initialAuthUrlError);
+  const [notice, setNotice] = useState<string | null>(null);
+  const [loading, setLoading] = useState(false);
+  /** Set when login fails because the email is unconfirmed — enables "Resend". */
+  const [unconfirmedEmail, setUnconfirmedEmail] = useState<string | null>(null);
+  const [resending, setResending] = useState(false);
+
+  const resend = async () => {
+    if (!unconfirmedEmail) return;
+    setResending(true);
+    try {
+      await authService.resendConfirmation(unconfirmedEmail);
+      setFormError(null);
+      setUnconfirmedEmail(null);
+      setNotice(`A new confirmation link was sent to ${unconfirmedEmail}.`);
+    } catch (err) {
+      setFormError(errorMessage(err));
+    } finally {
+      setResending(false);
+    }
+  };
+
+  const copy = isLoginMode ? COPY.login : COPY.register;
+
+  const toggleMode = () => {
+    setIsLoginMode((m) => !m);
+    // Email carries over between modes; secrets and messages don't.
+    setPassword('');
+    setConfirmPassword('');
+    setErrors({});
+    setFormError(null);
+    setNotice(null);
+    setUnconfirmedEmail(null);
+  };
+
+  const validate = (): FieldErrors => {
+    const next: FieldErrors = {};
+    if (!isLoginMode && !fullName.trim()) next.name = 'Full name is required.';
     if (!email.trim()) next.email = 'Email is required.';
     else if (!isValidEmail(email)) next.email = 'Enter a valid email address.';
     if (!password) next.password = 'Password is required.';
+    else if (!isLoginMode && password.length < MIN_PASSWORD_LENGTH) next.password = `Use at least ${MIN_PASSWORD_LENGTH} characters.`;
+    if (!isLoginMode) {
+      if (!confirmPassword) next.confirmPassword = 'Confirm your password.';
+      else if (confirmPassword !== password) next.confirmPassword = 'Passwords do not match.';
+    }
+    return next;
+  };
+
+  const submit = async (e: FormEvent) => {
+    e.preventDefault();
+    const next = validate();
     setErrors(next);
     setFormError(null);
+    setNotice(null);
+    setUnconfirmedEmail(null);
     if (Object.keys(next).length) return;
 
+    const cleanEmail = email.trim();
     setLoading(true);
     try {
-      await api.login({ email: email.trim(), password });
-      onSuccess();
+      if (isLoginMode) {
+        // On success the auth store loads the profile and the router moves on (dashboard or account status).
+        await signIn({ email: cleanEmail, password });
+        return;
+      }
+      // The admin_profiles row is created by the database trigger from this sign-up (full_name via metadata).
+      const { needsEmailConfirmation } = await signUp({ name: fullName.trim(), email: cleanEmail, password });
+      if (needsEmailConfirmation) {
+        // Back to login with the email prefilled.
+        setIsLoginMode(true);
+        setPassword('');
+        setConfirmPassword('');
+        setNotice(`Account created. We sent a confirmation link to ${cleanEmail}. Confirm your email, then log in. A Super Admin must approve your account before you can access the dashboard.`);
+      }
+      // Without email confirmation Supabase signs the user in immediately and the router takes over.
     } catch (err) {
       setFormError(errorMessage(err));
+      if ((err as { code?: string }).code === 'email_not_confirmed') setUnconfirmedEmail(cleanEmail);
     } finally {
       setLoading(false);
     }
@@ -197,61 +350,120 @@ function LoginForm({ onSuccess, onForgot }: { onSuccess: () => void; onForgot: (
 
   return (
     <>
-      <div className="mb-8">
+      {/* key re-runs the fade when the mode changes */}
+      <div key={isLoginMode ? 'login' : 'register'} className="fade-in mb-8">
         <span className="mb-4 inline-flex items-center gap-2 rounded-full bg-orange-50 px-3 py-1 text-xs font-medium text-orange-700 ring-1 ring-inset ring-orange-200">
           <span className="h-1.5 w-1.5 rounded-full bg-orange-500" /> Admin portal
         </span>
-        <h2 className="text-3xl font-semibold tracking-tight text-gray-900">Welcome back</h2>
-        <p className="mt-2 text-sm text-gray-500">Sign in to your account to continue.</p>
+        <h2 className="text-3xl font-semibold tracking-tight text-gray-900">{copy.title}</h2>
+        <p className="mt-2 text-sm text-gray-500">{copy.subtitle}</p>
       </div>
 
-      <form onSubmit={submit} noValidate className="space-y-5">
-        {formError && <Alert tone="error">{formError}</Alert>}
+      <form onSubmit={submit} noValidate>
+        {formError ? (
+          <div className="mb-5">
+            <Alert tone="error">
+              {formError}
+              {unconfirmedEmail && (
+                <button
+                  type="button"
+                  onClick={resend}
+                  disabled={resending}
+                  className="mt-1 block font-semibold text-red-800 underline hover:text-red-900 disabled:opacity-60"
+                >
+                  {resending ? 'Sending…' : 'Resend confirmation email'}
+                </button>
+              )}
+            </Alert>
+          </div>
+        ) : (
+          notice && <div className="mb-5"><Alert tone="success">{notice}</Alert></div>
+        )}
 
-        <Field id="login-email" label="Email" icon={Mail} error={errors.email}>
-          <input
-            id="login-email"
-            type="email"
-            autoComplete="email"
-            value={email}
-            onChange={(e) => setEmail(e.target.value)}
-            placeholder="Enter email..."
-            className={cn(inputClass, errors.email && 'border-red-400 focus:border-red-500 focus:ring-red-500/15')}
-          />
-        </Field>
+        {/* Register only: Full name (collapses above Email) */}
+        <Collapse open={!isLoginMode} position="above">
+            <Field id="auth-name" label="Full Name" icon={User} error={errors.name}>
+              <input
+                id="auth-name"
+                type="text"
+                autoComplete="name"
+                value={fullName}
+                onChange={(e) => setFullName(e.target.value)}
+                placeholder="Enter full name..."
+                aria-invalid={!!errors.name || undefined}
+                className={cn(inputClass, errors.name && invalidClass)}
+              />
+            </Field>
+        </Collapse>
 
-        <Field
-          id="login-password"
-          label="Password"
-          icon={Lock}
-          error={errors.password}
-          trailing={
-            <button type="button" onClick={onForgot} className="text-sm font-medium text-purple-600 hover:text-purple-700 hover:underline">
-              Forgot password?
-            </button>
-          }
-        >
-          <input
-            id="login-password"
-            type={showPassword ? 'text' : 'password'}
-            autoComplete="current-password"
-            value={password}
-            onChange={(e) => setPassword(e.target.value)}
-            placeholder="Enter password..."
-            className={cn(inputClass, 'pr-12', errors.password && 'border-red-400 focus:border-red-500 focus:ring-red-500/15')}
-          />
-          <button
-            type="button"
-            onClick={() => setShowPassword((s) => !s)}
-            className="absolute right-3 top-1/2 -translate-y-1/2 rounded-lg p-1.5 text-gray-400 hover:bg-gray-100 hover:text-gray-600"
-            aria-label={showPassword ? 'Hide password' : 'Show password'}
+        <div className="space-y-5">
+          <Field id="auth-email" label="Email" icon={Mail} error={errors.email}>
+            <input
+              id="auth-email"
+              type="email"
+              autoComplete="email"
+              value={email}
+              onChange={(e) => setEmail(e.target.value)}
+              placeholder="Enter email..."
+              aria-invalid={!!errors.email || undefined}
+              className={cn(inputClass, errors.email && invalidClass)}
+            />
+          </Field>
+
+          <Field
+            id="auth-password"
+            label="Password"
+            icon={Lock}
+            error={errors.password}
+            trailing={
+              isLoginMode ? (
+                <button type="button" onClick={onForgot} className="fade-in text-sm font-medium text-purple-600 hover:text-purple-700 hover:underline">
+                  Forgot password?
+                </button>
+              ) : (
+                <span className="fade-in text-xs text-gray-400">Min. {MIN_PASSWORD_LENGTH} characters</span>
+              )
+            }
           >
-            {showPassword ? <EyeOff className="h-4 w-4" /> : <Eye className="h-4 w-4" />}
-          </button>
-        </Field>
+            <PasswordInput
+              id="auth-password"
+              value={password}
+              onChange={setPassword}
+              invalid={!!errors.password}
+              autoComplete={isLoginMode ? 'current-password' : 'new-password'}
+            />
+          </Field>
+        </div>
 
-        <PrimaryButton loading={loading}>Log in</PrimaryButton>
+        {/* Register only: Confirm password */}
+        <Collapse open={!isLoginMode} position="below">
+          <Field id="auth-confirm" label="Confirm Password" icon={Lock} error={errors.confirmPassword}>
+            <PasswordInput
+              id="auth-confirm"
+              value={confirmPassword}
+              onChange={setConfirmPassword}
+              invalid={!!errors.confirmPassword}
+              autoComplete="new-password"
+              placeholder="Re-enter password..."
+            />
+          </Field>
+        </Collapse>
+
+        <div className="mt-6">
+          <PrimaryButton loading={loading}>{copy.submit}</PrimaryButton>
+        </div>
       </form>
+
+      <p className="mt-6 text-center text-sm text-gray-500">
+        {copy.switchPrompt}{' '}
+        <button
+          type="button"
+          onClick={toggleMode}
+          className="rounded font-semibold text-purple-600 hover:text-purple-700 hover:underline focus:outline-none focus-visible:ring-2 focus-visible:ring-purple-500/40"
+        >
+          {copy.switchAction}
+        </button>
+      </p>
 
       <div className="mt-8 flex items-center gap-3 rounded-xl border border-lime-200 bg-lime-50/60 px-4 py-3">
         <span className="flex h-8 w-8 shrink-0 items-center justify-center rounded-lg bg-lime-500/15 text-lime-700">
@@ -280,7 +492,7 @@ function ForgotPasswordForm({ onBack }: { onBack: () => void }) {
     setError(null);
     setLoading(true);
     try {
-      await api.requestPasswordReset(email.trim());
+      await authService.requestPasswordReset(email.trim());
       setSent(true);
     } catch (err) {
       setError(errorMessage(err));
@@ -309,7 +521,7 @@ function ForgotPasswordForm({ onBack }: { onBack: () => void }) {
             value={email}
             onChange={(e) => setEmail(e.target.value)}
             placeholder="Enter email..."
-            className={cn(inputClass, error && 'border-red-400 focus:border-red-500 focus:ring-red-500/15')}
+            className={cn(inputClass, error && invalidClass)}
           />
         </Field>
         <PrimaryButton loading={loading}>Send reset link</PrimaryButton>
