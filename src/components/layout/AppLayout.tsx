@@ -1,35 +1,40 @@
-import { useState } from 'react';
+import { Suspense, useState } from 'react';
 import { Outlet } from 'react-router-dom';
-import { Menu } from 'lucide-react';
+import { AlertTriangle, Menu } from 'lucide-react';
+import { NotificationsBell } from './NotificationsBell';
+import { SCHEMA_MISSING_MESSAGE } from '@/services/db';
 import { Sidebar } from './Sidebar';
 import { Logo } from './Logo';
 import { LogoutConfirmModal } from '@/components/modals/LogoutConfirmModal';
-import { useAdminStore } from '@/store/AdminStore';
-import { api } from '@/services/api';
+import { useToast } from '@/components/ui';
+import { useAuth } from '@/store/AuthStore';
 
-export function AppLayout({ onLogout }: { onLogout: () => void }) {
-  const { session } = useAdminStore();
+export function AppLayout() {
+  const { profile, signOut, schemaMissing } = useAuth();
   const [mobileOpen, setMobileOpen] = useState(false);
 
   // Logout confirmation modal
   const [isOpen, setIsOpen] = useState(false);
   const [loggingOut, setLoggingOut] = useState(false);
 
+  const notify = useToast();
+
+  // Supabase signOut clears the stored session; AuthStore then routes to /login.
   const confirmLogout = async () => {
     setLoggingOut(true);
     try {
-      await api.logout();
-    } finally {
+      await signOut();
+    } catch (e) {
+      notify(e instanceof Error ? e.message : 'Could not log out. Please try again.', 'error');
       setLoggingOut(false);
       setIsOpen(false);
-      onLogout();
     }
   };
 
   return (
     <div className="min-h-screen bg-gray-50">
       <Sidebar
-        session={session}
+        profile={profile}
         mobileOpen={mobileOpen}
         onClose={() => setMobileOpen(false)}
         onLogout={() => {
@@ -44,11 +49,19 @@ export function AppLayout({ onLogout }: { onLogout: () => void }) {
           <Menu className="h-5 w-5" />
         </button>
         <Logo variant="dark" />
+        <div className="ml-auto"><NotificationsBell /></div>
       </header>
 
       <main className="lg:pl-64">
         <div className="mx-auto max-w-7xl px-4 py-6 sm:px-6 lg:px-8 lg:py-8">
-          <Outlet />
+          {schemaMissing && (
+            <div role="alert" className="mb-6 flex items-start gap-2 rounded-xl border border-amber-200 bg-amber-50 px-4 py-3 text-sm text-amber-800">
+              <AlertTriangle className="mt-0.5 h-4 w-4 shrink-0" /> {SCHEMA_MISSING_MESSAGE}
+            </div>
+          )}
+          <Suspense fallback={<div className="flex justify-center py-20 text-sm text-gray-400" role="status">Loading…</div>}>
+            <Outlet />
+          </Suspense>
         </div>
       </main>
 

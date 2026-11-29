@@ -1,0 +1,14 @@
+{
+  "name": "leadcode-supabase-local-tests",
+  "private": true,
+  "type": "module",
+  "description": "Offline validation of the Supabase SQL and Edge Function against an in-process PostgreSQL (PGlite). Never connects to the live project.",
+  "scripts": {
+    "test": "node run-local.mjs && node contract-check.mjs",
+    "test:sql": "node run-local.mjs",
+    "test:contract": "node contract-check.mjs"
+  },
+  "devDependencies": {
+    "@electric-sql/pglite": "0.5.15"
+  }
+}

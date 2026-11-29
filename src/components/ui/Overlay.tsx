@@ -28,7 +28,7 @@ interface ModalProps {
   description?: string;
   children: ReactNode;
   footer?: ReactNode;
-  size?: 'sm' | 'md';
+  size?: 'sm' | 'md' | 'lg';
 }
 
 export function Modal({ open, onClose, title, description, children, footer, size = 'md' }: ModalProps) {
@@ -43,7 +43,7 @@ export function Modal({ open, onClose, title, description, children, footer, siz
         aria-label={title}
         className={cn(
           'relative w-full rounded-2xl bg-white shadow-xl',
-          size === 'sm' ? 'max-w-md' : 'max-w-lg',
+          size === 'sm' ? 'max-w-md' : size === 'lg' ? 'max-w-2xl' : 'max-w-lg',
         )}
       >
         <div className="flex items-start justify-between gap-4 border-b border-gray-100 px-6 py-4">
