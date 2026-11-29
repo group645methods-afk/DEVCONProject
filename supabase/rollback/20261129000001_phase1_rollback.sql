@@ -1,5 +1,7 @@
 -- =============================================================================
--- ROLLBACK for Phase 1 (revision 2). Only run if you need to undo Phase 1.
+-- ROLLBACK for Phase 1 (revision 3). Only run if you need to undo Phase 1.
+-- Run supabase/rollback/20261130000000_phase2_rollback.sql FIRST if Phase 2 was applied
+-- (this script refuses to run while Phase 2 objects exist).
 --
 -- DESTRUCTIVE: permanently deletes the audit log, system settings, the permission
 -- matrix and the approval-tracking columns (approved_by, status_detail, ...).
@@ -9,12 +11,24 @@
 -- the user → Unban), because suspension state is lost with status_detail.
 -- Accounts that were suspended or deactivated remain status = 'disabled'.
 --
--- Restores the pre-Phase-1 update policy and table privileges on admin_profiles.
+-- Restores the pre-Phase-1 Super Admin update policy and only the privileges that
+-- policy needs (SELECT, UPDATE for authenticated). It deliberately does NOT re-grant
+-- INSERT, DELETE, TRUNCATE, REFERENCES, TRIGGER, MAINTAIN or any access for anon /
+-- PUBLIC: those were never needed by the app and TRUNCATE bypasses RLS.
 -- Does not touch subjects, handle_new_admin(), guard_admin_profile_update() or
 -- is_active_super_admin().
 -- =============================================================================
 
 begin;
+
+do $$
+begin
+  if to_regclass('public.chapters') is not null or to_regclass('public.events') is not null
+     or to_regclass('public.lessons') is not null or to_regclass('public.app_migrations') is not null then
+    raise exception 'Phase 2 is still applied. Run supabase/rollback/20261130000000_phase2_rollback.sql first.';
+  end if;
+end;
+$$;
 
 -- Account-management and service functions
 drop function if exists public.admin_list_suspension_mismatches();
@@ -67,8 +81,8 @@ drop index if exists public.admin_profiles_role_idx;
 drop index if exists public.admin_profiles_created_at_idx;
 drop index if exists public.admin_profiles_email_lower_idx;
 
--- Restore the original update path and Supabase's default table privileges
-grant insert, update, delete, truncate on public.admin_profiles to anon, authenticated;
+-- Restore the original Super Admin update path with the minimum privileges it needs.
+grant select, update on public.admin_profiles to authenticated;
 
 drop policy if exists "admin_profiles_update_super_admin" on public.admin_profiles;
 create policy "admin_profiles_update_super_admin"

@@ -10,6 +10,7 @@ import { useAdminStore } from '@/store/AdminStore';
 import { useAuth } from '@/store/AuthStore';
 import { reportsService } from '@/services/platform';
 import { chaptersService } from '@/services/chapters';
+import { isSchemaMissing } from '@/services/db';
 import { formatDateTime, humanize, PLACEHOLDER } from '@/utils';
 
 export function MetricCard({ label, value, icon: Icon, hint, onClick }: { label: string; value: number | string; icon: LucideIcon; hint?: string; onClick?: () => void }) {
@@ -33,7 +34,12 @@ export default function OverviewPage() {
   const { can } = useAuth();
   const { lookups } = useAdminStore();
   const overview = useAsync(() => reportsService.dashboard(), []);
-  const people = useAsync(() => (can('chapters.view') ? chaptersService.stats() : Promise.resolve([])), [can]);
+  const people = useAsync(
+    () => (can('chapters.view')
+      ? chaptersService.stats().catch((e) => { if (isSchemaMissing(e)) return []; throw e; }) // no chapters table yet
+      : Promise.resolve([])),
+    [can],
+  );
   const o = overview.data;
   const roleLabel = (r: string) => lookups.roles.find((x) => x.value === r)?.label ?? humanize(r);
   const n = (v: number | null | undefined) => (overview.loading && !o ? '…' : v ?? 0);

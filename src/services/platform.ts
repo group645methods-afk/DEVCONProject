@@ -1,5 +1,5 @@
 import { getSupabase, supabaseUrl, supabasePublishableKey } from './supabase';
-import { rpc, unwrap } from './db';
+import { isSchemaMissing, rpc, unwrap } from './db';
 import type {
   Announcement,
   AppNotification,
@@ -21,8 +21,28 @@ export interface DateRange {
 
 const range = (r: DateRange) => ({ p_from: r.from || null, p_to: r.to || null });
 
+/** Overview from admin_profiles alone, for the original schema (before dashboard_overview() exists). RLS decides which rows are counted. */
+async function originalSchemaDashboard(): Promise<DashboardOverview> {
+  const rows = unwrap(await getSupabase().from('admin_profiles').select('role, status')) as { role: string; status: string }[];
+  const byRole: Record<string, number> = {};
+  for (const r of rows) byRole[r.role] = (byRole[r.role] ?? 0) + 1;
+  return {
+    scope: 'organization',
+    users: { total: rows.length, active: rows.filter((r) => r.status === 'active').length, by_role: byRole },
+    pending_approvals: rows.filter((r) => r.status === 'pending').length,
+    chapters: { total: 0, active: 0 }, // no chapters table yet
+    events: null,
+    lessons: null,
+    recent_activity: null,
+  };
+}
+
 export const reportsService = {
-  dashboard: () => rpc<DashboardOverview>('dashboard_overview'),
+  dashboard: () =>
+    rpc<DashboardOverview>('dashboard_overview').catch((e) => {
+      if (!isSchemaMissing(e)) throw e;
+      return originalSchemaDashboard();
+    }),
   overview: (r: DateRange) => rpc<ReportOverview>('report_overview', range(r)),
   chapters: (r: DateRange) => rpc<ReportChapterRow[]>('report_chapters', range(r)),
   events: (r: DateRange) => rpc<ReportEventRow[]>('report_events', range(r)),

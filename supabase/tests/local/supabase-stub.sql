@@ -7,8 +7,9 @@
 --   * admin_profiles columns/constraints and handle_new_admin() follow the audit
 --     summary (id, full_name, email, role, status, created_at; new users get
 --     role = pending, status = pending, full_name from user metadata).
---   * public.subjects is a placeholder with RLS deliberately OFF so the exposure
---     scan in phase1_checks.sql can be seen to detect an unprotected table.
+--   * public.subjects is a placeholder (structure unknown) mirroring the live state
+--     reported by the precheck: RLS enabled, no policies, Supabase default grants.
+--   * The live-like lead_learner / pending account is seeded by run-local.mjs.
 -- The real guard trigger / is_active_super_admin() / policies are loaded from
 -- supabase/admin_profiles_security.sql by the runner.
 -- =============================================================================
@@ -102,6 +103,8 @@ create trigger on_auth_user_created
   after insert on auth.users
   for each row execute function public.handle_new_admin();
 
--- Placeholder for the existing public.subjects table (structure unknown)
+-- Placeholder for the existing public.subjects table (structure unknown). Mirrors the
+-- live state reported by the precheck: RLS enabled, no policies, Supabase default grants.
 create table public.subjects (id bigint generated always as identity primary key, name text not null);
 insert into public.subjects (name) values ('placeholder subject');
+alter table public.subjects enable row level security;

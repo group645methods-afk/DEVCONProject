@@ -143,7 +143,10 @@ export function AuthProvider({ children }: { children: ReactNode }) {
       profileError,
       permissions,
       schemaMissing,
-      can: (permission) => permissions.has(permission),
+      // Original schema (no my_access()): an active Super Admin keeps full access in the UI, as before the
+      // migrations. The database still decides every read and write (existing RLS policies and guard trigger).
+      can: (permission) =>
+        permissions.has(permission) || (schemaMissing && profile?.role === 'super_admin' && profile?.status === 'active'),
       refreshAccess: async () => {
         if (userId) await loadProfile(userId);
       },

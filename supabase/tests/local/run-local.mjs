@@ -114,8 +114,32 @@ section('1-2. Supabase stand-in, existing schema and admin_profiles_security.sql
 await db.exec(read(FILES.stub));
 const superId = await createUser('Local Super Admin');
 await sys(`update public.admin_profiles set role = 'super_admin', status = 'active' where id = $1`, [superId]);
+// Mirrors the live database: one account with a role assigned while still pending.
+const preassignedId = await createUser('Live-like Pending Lead Learner');
+await sys(`update public.admin_profiles set role = 'lead_learner' where id = $1`, [preassignedId]);
 await sysExec(read(FILES.security));
 ok('stand-in and existing security objects loaded');
+
+const subjectsAcl = async () => (await sys(`select coalesce(relacl::text, '') as acl, relrowsecurity as rls from pg_class where oid = 'public.subjects'::regclass`)).rows[0];
+const subjectsBefore = await subjectsAcl();
+
+// Blocker regression: the migration must still abort on the one unsafe combination
+// (an ACTIVE account with no real role), and leave nothing behind when it does.
+{
+  const probe = new PGlite();
+  await probe.exec(read(FILES.stub));
+  const id = crypto.randomUUID();
+  await probe.query(`insert into auth.users (id, email, email_confirmed_at, raw_user_meta_data) values ($1, 'a@example.invalid', now(), '{}')`, [id]);
+  await probe.query(`update public.admin_profiles set status = 'active' where id = $1`, [id]); // active + role 'pending'
+  await probe.exec(read(FILES.security));
+  let msg = '';
+  try { await probe.exec(read(FILES.migration)); } catch (e) { msg = String(e.message); }
+  await probe.exec('rollback'); // the SQL Editor rolls back on error; PGlite leaves the failed transaction open
+  const leftover = (await probe.query(`select to_regclass('public.roles') is not null as t`)).rows[0].t;
+  check(/active account\(s\) have the pending role/.test(msg) && !leftover,
+    'migration aborts cleanly on an ACTIVE account with the pending role (nothing applied)', msg.split('\n')[0].slice(0, 90));
+  await probe.close();
+}
 
 section('3. Read-only audit queries (before migration)');
 for (const key of ['inspect', 'precheck']) {
@@ -124,10 +148,10 @@ for (const key of ['inspect', 'precheck']) {
     const value = JSON.parse(Object.values(res.rows[0])[0]);
     ok(`${FILES[key]} runs`, `${Object.keys(value).length} keys`);
     if (key === 'precheck') {
-      check(value.constraint_precheck['pending_status_with_non_pending_role (migration aborts if > 0)'] === 0
+      check(value.constraint_precheck['pending_status_with_a_role (allowed; grants nothing until approved)'] === 1
         && value.constraint_precheck['active_status_with_pending_role (migration aborts if > 0)'] === 0,
-        'precheck: existing rows satisfy the new constraint');
-      check(value.subjects_rls_enabled === false, 'precheck reports subjects RLS state', `rls_enabled=${value.subjects_rls_enabled}`);
+        'precheck: reports the pending account with a pre-assigned role (allowed) and no blocking rows');
+      check(value.subjects_rls_enabled === true, 'precheck reports subjects RLS state', `rls_enabled=${value.subjects_rls_enabled}`);
       check(Array.isArray(value.policies_without_status_check)
         && value.policies_without_status_check.some((p) => p.name === 'admin_profiles_select_own'),
         'precheck flags policies without a status check', value.policies_without_status_check.map((p) => p.name).join(', '));
@@ -191,16 +215,44 @@ for (const [sig, roles] of Object.entries(EXPECT)) {
 }
 check(grantProblems.length === 0, 'function EXECUTE grants match the design', grantProblems.join('; ') || `${Object.keys(EXPECT).length} functions × 3 roles`);
 
+// Privileges RLS does not govern (TRUNCATE, REFERENCES, TRIGGER, MAINTAIN on 17+) and all writes.
+const PRIV_SQL = `'INSERT, UPDATE, DELETE, TRUNCATE, REFERENCES, TRIGGER'`;
+const maintainSql = (r, t) => `case when current_setting('server_version_num')::int >= 170000 then has_table_privilege(${r}, ${t}, 'MAINTAIN') else false end`;
+// Catalog ACL of a relation: { PUBLIC: [...], anon: [...], ... } from pg_class.relacl (grantee oid 0 = PUBLIC).
+// Used for PUBLIC, which is a pseudo-role: its grants are read from the catalog, not inferred.
+async function catalogAcl(rel) {
+  const rows = (await sys(`select coalesce(r.rolname::text, 'PUBLIC') as grantee, a.privilege_type as p
+                             from pg_class c
+                            cross join lateral aclexplode(coalesce(c.relacl, acldefault('r', c.relowner))) a
+                             left join pg_roles r on r.oid = a.grantee
+                            where c.oid = $1::regclass and a.grantee <> c.relowner
+                            order by 1, 2`, [rel])).rows;
+  const out = {};
+  for (const x of rows) (out[x.grantee] ??= []).push(x.p);
+  return out;
+}
+const PHASE1_TABLES = ['admin_profiles', 'roles', 'permissions', 'role_permissions', 'audit_logs', 'system_settings'];
+// Effective privileges for the two API roles (has_table_privilege follows role inheritance).
 const tablePrivs = (await sys(`
-  select t, r,
-         has_table_privilege(r, 'public.' || t, 'select') as sel,
-         has_table_privilege(r, 'public.' || t, 'insert') or has_table_privilege(r, 'public.' || t, 'update')
-           or has_table_privilege(r, 'public.' || t, 'delete') as write
-    from unnest(array['admin_profiles','roles','permissions','role_permissions','audit_logs','system_settings']) t,
-         unnest(array['anon','authenticated']) r`)).rows;
+  select t, r, has_table_privilege(r, 'public.' || t, ${PRIV_SQL}) or ${maintainSql('r', "'public.' || t")} as write
+    from unnest($1::text[]) t, unnest(array['anon','authenticated']) r`, [PHASE1_TABLES])).rows;
 const writable = tablePrivs.filter((p) => p.write);
-check(writable.length === 0, 'anon/authenticated have no INSERT/UPDATE/DELETE on Phase 1 tables or admin_profiles',
+check(writable.length === 0, 'effective: anon/authenticated have no write, TRUNCATE, REFERENCES, TRIGGER or MAINTAIN on admin_profiles or Phase 1 tables',
   writable.map((p) => `${p.r}:${p.t}`).join(', '));
+const publicGrants = [];
+for (const t of PHASE1_TABLES) if ((await catalogAcl(`public.${t}`)).PUBLIC) publicGrants.push(t);
+check(publicGrants.length === 0, 'catalog: no grants to PUBLIC on admin_profiles or any Phase 1 table', publicGrants.join(', '));
+const apAcl = await catalogAcl('public.admin_profiles');
+check(!apAcl.anon && !apAcl.PUBLIC && JSON.stringify(apAcl.authenticated) === '["SELECT"]',
+  'catalog: admin_profiles grants = authenticated SELECT only (+ service_role); nothing for anon/PUBLIC', JSON.stringify(apAcl));
+const apSelect = (await sys(`select has_table_privilege('anon', 'public.admin_profiles', 'SELECT') as anon,
+                                    has_table_privilege('authenticated', 'public.admin_profiles', 'SELECT') as auth`)).rows[0];
+check(!apSelect.anon && apSelect.auth, 'effective: admin_profiles SELECT for authenticated only (RLS-filtered)');
+const preassigned = (await sys(`select role, status, status_detail from public.admin_profiles where id = $1`, [preassignedId])).rows[0];
+check(preassigned.role === 'lead_learner' && preassigned.status === 'pending' && preassigned.status_detail === null,
+  'existing lead_learner / pending account is left exactly as it was', JSON.stringify(preassigned));
+const subjectsAfterP1 = await subjectsAcl();
+check(JSON.stringify(subjectsAfterP1) === JSON.stringify(subjectsBefore), 'public.subjects privileges and RLS untouched by Phase 1');
 const rlsOff = (await sys(`select relname from pg_class where relnamespace = 'public'::regnamespace
                             and relname in ('admin_profiles','roles','permissions','role_permissions','audit_logs','system_settings')
                             and not relrowsecurity`)).rows;
@@ -229,8 +281,8 @@ await sys(`update public.system_settings set value = '"DEVCON Kids"' where key =
 section('6. phase1_checks.sql');
 const report = await runChecks('first run');
 if (report) {
-  check(report.lines.some((l) => /^WARN I (anon|disabled) can read 1 row\(s\) from public\.subjects/.test(l)),
-    'exposure scan detects the unprotected placeholder subjects table (expected WARN)');
+  check(['anon', 'disabled'].every((w) => report.lines.some((l) => l.startsWith(`PASS I ${w} can read 0 row(s) from public.subjects`))),
+    'exposure scan: subjects (RLS on, no policies, as on live) exposes 0 rows to anon and disabled accounts');
 }
 
 // =============================================================================
@@ -569,16 +621,65 @@ if (phase2Applied) {
   const writable2 = (await sys(`select c.relname, r from pg_class c, unnest(array['anon','authenticated']) r
                                  where c.relnamespace = 'public'::regnamespace and c.relkind in ('r','v')
                                    and c.relname <> 'subjects'
-                                   and (has_table_privilege(r, c.oid, 'insert') or has_table_privilege(r, c.oid, 'update')
-                                        or has_table_privilege(r, c.oid, 'delete'))`)).rows;
-  check(writable2.length === 0, 'anon/authenticated cannot INSERT/UPDATE/DELETE any Phase 1/2 table or view',
+                                   and (has_table_privilege(r, c.oid, ${PRIV_SQL}) or ${maintainSql('r', 'c.oid')})`)).rows;
+  check(writable2.length === 0, 'effective: anon/authenticated have no write, TRUNCATE, REFERENCES, TRIGGER or MAINTAIN on any Phase 1/2 table or view',
     writable2.map((w) => `${w.r}:${w.relname}`).join(', '));
+  const publicGrants2 = (await sys(`select c.relname from pg_class c
+                                     cross join lateral aclexplode(coalesce(c.relacl, acldefault('r', c.relowner))) a
+                                     where c.relnamespace = 'public'::regnamespace and c.relkind in ('r','v')
+                                       and c.relname <> 'subjects' and a.grantee = 0
+                                     group by c.relname order by 1`)).rows.map((r) => r.relname);
+  check(publicGrants2.length === 0, 'catalog: no grants to PUBLIC on any Phase 1/2 table or view', publicGrants2.join(', '));
   const anonReadable = (await sys(`select c.relname from pg_class c
                                     where c.relnamespace = 'public'::regnamespace and c.relkind in ('r','v')
                                       and c.relname <> 'subjects' and has_table_privilege('anon', c.oid, 'select')
                                     order by 1`)).rows.map((r) => r.relname);
-  const anonOk = anonReadable.every((t) => t.startsWith('public_') || t === 'system_settings' || t === 'admin_profiles');
-  check(anonOk, 'anon SELECT grants limited to public_* views, system_settings and (RLS-protected) admin_profiles', anonReadable.join(', '));
+  const anonOk = anonReadable.every((t) => t.startsWith('public_') || t === 'system_settings');
+  check(anonOk, 'anon SELECT grants limited to public_* views and system_settings', anonReadable.join(', '));
+  check(JSON.stringify(await subjectsAcl()) === JSON.stringify(subjectsBefore), 'public.subjects privileges and RLS untouched by Phase 2');
+
+  // ---- Response shapes the frontend depends on (src/types: Access, DashboardOverview) ----
+  const asUser = async (uid, sql) => {
+    await db.exec(`reset role; select set_config('request.jwt.claims', '${JSON.stringify({ sub: uid, role: 'authenticated' })}', false); set role authenticated;`);
+    try { return { data: (await db.query(sql)).rows[0], error: null }; }
+    catch (e) { return { data: null, error: e }; }
+    finally { await db.exec(`reset role; select set_config('request.jwt.claims', '', false);`); }
+  };
+  const isNum = (x) => typeof x === 'number';
+  const shapeAccess = (a) => a && typeof a.user_id === 'string' && typeof a.role === 'string' && typeof a.status === 'string'
+    && Array.isArray(a.permissions) && a.permissions.every((p) => typeof p === 'string')
+    && Object.keys(a).sort().join() === 'permissions,role,status,user_id';
+  const shapeDashboard = (d, { events, lessons, approvals, activity }) => {
+    const keys = 'chapters,events,lessons,pending_approvals,recent_activity,scope,users';
+    if (!d || Object.keys(d).sort().join() !== keys) return 'top-level keys ' + Object.keys(d ?? {}).sort().join();
+    if (!['organization', 'chapter'].includes(d.scope)) return 'scope';
+    if (!(isNum(d.users.total) && isNum(d.users.active) && typeof d.users.by_role === 'object')) return 'users';
+    if (!(isNum(d.chapters.total) && isNum(d.chapters.active))) return 'chapters';
+    if (approvals ? !isNum(d.pending_approvals) : d.pending_approvals !== null) return 'pending_approvals';
+    if (events ? !(d.events && isNum(d.events.total) && isNum(d.events.active) && isNum(d.events.draft) && Array.isArray(d.events.by_month)
+        && d.events.by_month.every((m) => typeof m.month === 'string' && /^\d{4}-\d{2}$/.test(m.month) && isNum(m.events))) : d.events !== null) return 'events';
+    if (lessons ? !(d.lessons && ['total', 'published', 'in_review', 'draft'].every((k) => isNum(d.lessons[k]))) : d.lessons !== null) return 'lessons';
+    if (activity ? !(Array.isArray(d.recent_activity) && d.recent_activity.every((a) => isNum(a.id) && typeof a.occurred_at === 'string'
+        && typeof a.action === 'string' && typeof a.entity_type === 'string' && (a.actor_email === null || typeof a.actor_email === 'string'))) : d.recent_activity !== null) return 'recent_activity';
+    return null;
+  };
+  const llId = await createUser('Shape Lead Learner');
+  await sys(`update public.admin_profiles set role = 'lead_learner', status = 'active' where id = $1`, [llId]);
+  await sys(`insert into public.events (title, slug, starts_at, ends_at) values ('Shape event', 'shape-event-' || substr(md5(random()::text), 1, 6), now(), now() + interval '1 day')`);
+  const accSuper = await asUser(superId, `select public.my_access() as v`);
+  check(shapeAccess(accSuper.data?.v) && accSuper.data.v.permissions.length === 28, 'my_access() shape matches Access (super admin, 28 permissions)');
+  const accPending = await asUser(preassignedId, `select public.my_access() as v`);
+  check(shapeAccess(accPending.data?.v) && accPending.data.v.permissions.length === 0 && accPending.data.v.role === 'lead_learner',
+    'my_access() for the pending account with a pre-assigned role: correct shape, zero permissions');
+  const dSuper = await asUser(superId, `select public.dashboard_overview() as v`);
+  const errSuper = shapeDashboard(dSuper.data?.v, { events: true, lessons: true, approvals: true, activity: true });
+  check(!dSuper.error && errSuper === null, 'dashboard_overview() shape matches DashboardOverview (super admin: all sections)', dSuper.error?.message ?? errSuper ?? '');
+  const dLl = await asUser(llId, `select public.dashboard_overview() as v`);
+  const errLl = shapeDashboard(dLl.data?.v, { events: true, lessons: true, approvals: false, activity: false });
+  check(!dLl.error && errLl === null, 'dashboard_overview() shape for a lead learner: approvals and activity are null', dLl.error?.message ?? errLl ?? '');
+  const dPending = await asUser(preassignedId, `select public.dashboard_overview() as v`);
+  check(dPending.error?.code === '42501', 'dashboard_overview() refuses the pending account (42501)', dPending.error?.code ?? 'no error');
+  await sys(`delete from public.events where title = 'Shape event'`);
   const noRls = (await sys(`select relname from pg_class where relnamespace = 'public'::regnamespace and relkind = 'r'
                               and relname <> 'subjects' and not relrowsecurity`)).rows.map((r) => r.relname);
   check(noRls.length === 0, 'RLS enabled on every Phase 1/2 table', noRls.join(', '));
@@ -590,12 +691,19 @@ if (phase2Applied) {
   await applyPhase2('re-run');
   const lines2 = await runPhase2Checks('phase 2');
   if (lines2) {
-    check(lines2.some((l) => /^WARN X (anon|disabled) reads 1 row\(s\) from public\.subjects/.test(l)),
-      'phase 2 exposure scan flags the unprotected placeholder subjects table (expected WARN)');
+    check(['anon', 'disabled'].every((w) => lines2.some((l) => l.startsWith(`PASS X ${w} reads 0 from public.subjects`))),
+      'phase 2 exposure scan: subjects exposes 0 rows to anon and disabled accounts');
   }
   await runChecks('phase 1 regression with phase 2 applied');
 
   section('10. Phase 2 rollback');
+  {
+    let msg = '';
+    try { await sysExec(read(FILES.rollback)); } catch (e) { msg = String(e.message); }
+    await db.exec('rollback');
+    const stillThere = (await sys(`select to_regclass('public.roles') is not null and to_regclass('public.chapters') is not null as ok`)).rows[0].ok;
+    check(/Phase 2 is still applied/.test(msg) && stillThere, 'Phase 1 rollback refuses to run while Phase 2 is applied (nothing dropped)', msg.split('\n')[0]);
+  }
   for (const run of [1, 2]) {
     try {
       await sysExec(read(PHASE2_ROLLBACK));
@@ -646,6 +754,17 @@ const leftovers = (await sys(`
   select 'index ' || indexname from pg_indexes where schemaname = 'public' and indexname in
      ('admin_profiles_status_idx','admin_profiles_role_idx','admin_profiles_created_at_idx','admin_profiles_email_lower_idx')`)).rows;
 check(leftovers.length === 0, 'rollback removes every Phase 1 object', leftovers.map((r) => r.o).join(', '));
+const rbPrivs = (await sys(`select has_table_privilege('authenticated', 'public.admin_profiles', 'SELECT') as sel,
+                                   has_table_privilege('authenticated', 'public.admin_profiles', 'UPDATE') as upd,
+                                   has_table_privilege('authenticated', 'public.admin_profiles', 'INSERT, DELETE, TRUNCATE, REFERENCES, TRIGGER') as extra,
+                                   has_table_privilege('anon', 'public.admin_profiles', 'SELECT, INSERT, UPDATE, DELETE, TRUNCATE, REFERENCES, TRIGGER') as anon`)).rows[0];
+check(rbPrivs.sel && rbPrivs.upd && !rbPrivs.extra && !rbPrivs.anon,
+  'effective after rollback: authenticated SELECT+UPDATE only; anon nothing', JSON.stringify(rbPrivs));
+const rbAcl = await catalogAcl('public.admin_profiles');
+check(!rbAcl.PUBLIC && !rbAcl.anon && JSON.stringify(rbAcl.authenticated) === '["SELECT","UPDATE"]',
+  'catalog after rollback: no INSERT/DELETE/TRUNCATE/REFERENCES/TRIGGER/MAINTAIN, nothing for anon or PUBLIC', JSON.stringify(rbAcl));
+const preassignedAfterRb = (await sys(`select role, status from public.admin_profiles where id = $1`, [preassignedId])).rows[0];
+check(preassignedAfterRb.role === 'lead_learner' && preassignedAfterRb.status === 'pending', 'rollback keeps the lead_learner / pending account unchanged');
 
 // Compare pre-existing objects. Data rows created by the tests after the snapshot are excluded.
 const afterRaw = JSON.parse(await snapshotExisting());

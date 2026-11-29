@@ -56,7 +56,10 @@ export function AppLayout() {
         <div className="mx-auto max-w-7xl px-4 py-6 sm:px-6 lg:px-8 lg:py-8">
           {schemaMissing && (
             <div role="alert" className="mb-6 flex items-start gap-2 rounded-xl border border-amber-200 bg-amber-50 px-4 py-3 text-sm text-amber-800">
-              <AlertTriangle className="mt-0.5 h-4 w-4 shrink-0" /> {SCHEMA_MISSING_MESSAGE}
+              <AlertTriangle className="mt-0.5 h-4 w-4 shrink-0" />
+              {profile?.role === 'super_admin'
+                ? 'The database is on its original schema. Overview and Users and Roles work; Chapters, Camps and Events, Lessons, Announcements and Reports need the Supabase migrations in supabase/migrations (see README).'
+                : SCHEMA_MISSING_MESSAGE}
             </div>
           )}
           <Suspense fallback={<div className="flex justify-center py-20 text-sm text-gray-400" role="status">Loading…</div>}>

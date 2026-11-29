@@ -1,5 +1,5 @@
 import { getSupabase } from './supabase';
-import { DbError, invokeAdminUsers, rpc, toDbError, unwrap } from './db';
+import { DbError, invokeAdminUsers, isSchemaMissing, rpc, toDbError, unwrap } from './db';
 import type { AdminProfile, PermissionInfo, RoleInfo, User } from '@/types';
 import { ADMIN_ROLES } from '@/types';
 import { humanize } from '@/utils';
@@ -41,7 +41,11 @@ const toUser = (p: AdminProfile, chapterIds: string[]): User => ({
   email: p.email ?? '',
   role: p.role,
   status: p.status,
-  statusDetail: p.status_detail ?? null,
+  // Original schema has no status_detail column: a disabled account that never had a role was rejected,
+  // otherwise it was deactivated (the same rule the Phase 1 migration backfills).
+  statusDetail: p.status_detail !== undefined
+    ? p.status_detail ?? null
+    : p.status === 'disabled' ? (p.role === 'pending' ? 'rejected' : 'deactivated') : null,
   statusReason: p.status_reason ?? null,
   joinedAt: p.created_at,
   approvedAt: p.approved_at ?? null,
@@ -49,6 +53,27 @@ const toUser = (p: AdminProfile, chapterIds: string[]): User => ({
   statusChangedAt: p.status_changed_at ?? null,
   chapterIds,
 });
+
+/**
+ * Original schema (Phase 1 migration not applied): the account functions do not exist yet,
+ * so update the row directly. Only the existing admin_profiles_update_super_admin policy and
+ * guard_admin_profile_update trigger allow this: an active Super Admin changing another account.
+ */
+async function withOriginalSchemaFallback(
+  call: () => Promise<unknown>,
+  id: string,
+  patch: Partial<Pick<AdminProfile, 'role' | 'status' | 'full_name'>>,
+): Promise<unknown> {
+  try {
+    return await call();
+  } catch (e) {
+    if (!isSchemaMissing(e)) throw e;
+    const { data, error } = await getSupabase().from('admin_profiles').update(patch).eq('id', id).select(BASE_COLUMNS).maybeSingle();
+    if (error) throw toDbError(error);
+    if (!data) throw new DbError('You do not have permission to change this account.', '42501');
+    return data;
+  }
+}
 
 export const usersService = {
   /** Accounts visible to the caller (RLS: all for Super Admins, otherwise only yourself). */
@@ -78,12 +103,20 @@ export const usersService = {
     return { permissions: unwrap(p) as PermissionInfo[], grants: unwrap(g) as { role: string; permission: string }[] };
   },
 
-  approve: (id: string, role: string, note: string) => rpc('admin_approve_account', { p_user_id: id, p_role: role, p_note: note || null }),
-  reject: (id: string, reason: string) => rpc('admin_reject_account', { p_user_id: id, p_reason: reason }),
-  setRole: (id: string, role: string, reason?: string) => rpc('admin_set_role', { p_user_id: id, p_role: role, p_reason: reason || null }),
-  deactivate: (id: string, reason: string) => rpc('admin_set_account_status', { p_user_id: id, p_action: 'deactivate', p_reason: reason }),
-  reactivate: (id: string, reason?: string) => rpc('admin_set_account_status', { p_user_id: id, p_action: 'reactivate', p_reason: reason || null }),
-  updateName: (id: string, name: string) => rpc('admin_update_profile', { p_user_id: id, p_full_name: name }),
+  approve: (id: string, role: string, note: string) => {
+    if (!role || role === 'pending') return Promise.reject(new DbError('Select the role this person will have.', '22023'));
+    return withOriginalSchemaFallback(() => rpc('admin_approve_account', { p_user_id: id, p_role: role, p_note: note || null }), id, { role, status: 'active' });
+  },
+  reject: (id: string, reason: string) =>
+    withOriginalSchemaFallback(() => rpc('admin_reject_account', { p_user_id: id, p_reason: reason }), id, { status: 'disabled' }),
+  setRole: (id: string, role: string, reason?: string) =>
+    withOriginalSchemaFallback(() => rpc('admin_set_role', { p_user_id: id, p_role: role, p_reason: reason || null }), id, { role }),
+  deactivate: (id: string, reason: string) =>
+    withOriginalSchemaFallback(() => rpc('admin_set_account_status', { p_user_id: id, p_action: 'deactivate', p_reason: reason }), id, { status: 'disabled' }),
+  reactivate: (id: string, reason?: string) =>
+    withOriginalSchemaFallback(() => rpc('admin_set_account_status', { p_user_id: id, p_action: 'reactivate', p_reason: reason || null }), id, { status: 'active' }),
+  updateName: (id: string, name: string) =>
+    withOriginalSchemaFallback(() => rpc('admin_update_profile', { p_user_id: id, p_full_name: name }), id, { full_name: name.trim() }),
   updateOwnName: (name: string) => rpc('update_own_profile', { p_full_name: name }),
 
   /** Suspension also blocks sign-in in Supabase Auth, so it runs in the admin-users Edge Function. */

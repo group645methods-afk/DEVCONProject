@@ -329,12 +329,82 @@ begin
   v_cases := v_cases || jsonb_build_array(
     jsonb_build_array('H1 active + status_detail rejected', 'system',
       'update public.admin_profiles set status_detail = ''rejected'' where id = ''{target}''', '23514'),
-    jsonb_build_array('H2 pending status with a real role', 'system',
-      'update public.admin_profiles set status = ''pending'' where id = ''{target}''', '23514'),
+    jsonb_build_array('H2 pending status with a status_detail', 'system',
+      'update public.admin_profiles set status = ''pending'', status_detail = ''deactivated'' where id = ''{target}''', '23514'),
     jsonb_build_array('H3 disabled without status_detail', 'system',
       'update public.admin_profiles set status = ''disabled'' where id = ''{target}''', '23514'),
     jsonb_build_array('H4 active with the pending role', 'system',
       'update public.admin_profiles set role = ''pending'' where id = ''{target}''', '23514')
+  );
+
+  -- ------------------------------------- P. pending account with a pre-assigned role
+  -- (the live database has one: role lead_learner, status pending)
+  v_cases := v_cases || jsonb_build_array(
+    jsonb_build_array('P1 a pending account may carry a pre-assigned role', 'system',
+      'update public.admin_profiles set role = ''lead_learner'', status = ''pending'', status_detail = null where id = ''{actor}''', 'ok'),
+    jsonb_build_array('P2 pre-assigned role grants no permissions', 'actor',
+      'select 1/(case when jsonb_array_length(public.my_access() -> ''permissions'') = 0 and not public.is_active_admin() and not public.has_permission(''lessons.view'') and not public.has_permission(''chapters.view'') then 1 else 0 end)', 'ok'),
+    jsonb_build_array('P3 pending account cannot read the audit log or matrix', 'actor',
+      'select 1/(case when (select count(*) from public.audit_logs) = 0 and (select count(*) from public.role_permissions) = 0 then 1 else 0 end)', 'denied'),
+    jsonb_build_array('P4 pending account cannot change its own role directly', 'actor',
+      'update public.admin_profiles set role = ''super_admin'' where id = ''{actor}''', '42501'),
+    jsonb_build_array('P5 pending account cannot activate itself directly', 'actor',
+      'update public.admin_profiles set status = ''active'' where id = ''{actor}''', '42501'),
+    jsonb_build_array('P6 pending account cannot change its own role through the functions', 'actor',
+      'select public.admin_set_role(''{actor}'', ''super_admin'', null)', '42501'),
+    jsonb_build_array('P7 roles of unapproved accounts cannot be changed (choose it when approving)', 'super',
+      'select public.admin_set_role(''{actor}'', ''curriculum_evaluator'', null)', '22023'),
+    jsonb_build_array('P8 approval requires an explicit role (null)', 'super',
+      'select public.admin_approve_account(''{actor}'', null, null)', '22023'),
+    jsonb_build_array('P9 approval requires an explicit role (empty)', 'super',
+      'select public.admin_approve_account(''{actor}'', '''', null)', '22023'),
+    jsonb_build_array('P10 the pre-assigned role is unchanged by failed attempts', 'system',
+      'select 1/(case when exists (select 1 from public.admin_profiles where id = ''{actor}'' and role = ''lead_learner'' and status = ''pending'') then 1 else 0 end)', 'ok'),
+    jsonb_build_array('P11 reject a pending account that has a pre-assigned role', 'super',
+      'select public.admin_reject_account(''{actor}'', ''phase 1 pre-assigned test'')', 'ok'),
+    jsonb_build_array('P12 rejected → disabled/rejected; role kept but grants nothing', 'actor',
+      'select 1/(case when (select status = ''disabled'' and status_detail = ''rejected'' and role = ''lead_learner'' from public.admin_profiles where id = ''{actor}'') and jsonb_array_length(public.my_access() -> ''permissions'') = 0 then 1 else 0 end)', 'ok'),
+    jsonb_build_array('P13 rejected accounts cannot be reactivated (only approved)', 'super',
+      'select public.admin_set_account_status(''{actor}'', ''reactivate'', null)', '22023')
+  );
+  if v_mode = 'synthetic' then
+    v_cases := v_cases || jsonb_build_array(
+      jsonb_build_array('P14 re-approve the rejected account with an explicitly chosen role', 'super',
+        'select 1/(case when (public.admin_approve_account(''{actor}'', ''curriculum_evaluator'', ''role confirmed'')).role = ''curriculum_evaluator'' then 1 else 0 end)', 'ok'),
+      jsonb_build_array('P15 re-approval is audited with the chosen role', 'system',
+        'select 1/(case when exists (select 1 from public.audit_logs where action = ''account.approved'' and entity_id = ''{actor}'' and new_values ->> ''role'' = ''curriculum_evaluator'' and old_values ->> ''status'' = ''disabled'') then 1 else 0 end)', 'ok')
+    );
+  else
+    r := r || E'SKIP P14-P15 re-approval checks (need synthetic users with confirmed email)\n';
+  end if;
+
+  -- --------------------------------------------- L. least privilege on admin_profiles
+  v_cases := v_cases || jsonb_build_array(
+    -- L1: effective privileges (has_table_privilege follows role inheritance) for the two API roles.
+    jsonb_build_array('L1 effective: anon has no privileges on admin_profiles; authenticated has SELECT only', 'system',
+      'select 1/(case when not has_table_privilege(''anon'', ''public.admin_profiles'', ''SELECT, INSERT, UPDATE, DELETE, TRUNCATE, REFERENCES, TRIGGER'')
+                        and has_table_privilege(''authenticated'', ''public.admin_profiles'', ''SELECT'')
+                        and not has_table_privilege(''authenticated'', ''public.admin_profiles'', ''INSERT, UPDATE, DELETE, TRUNCATE, REFERENCES, TRIGGER'')
+                   then 1 else 0 end)', 'ok'),
+    -- L1b: catalog ACL (aclexplode over pg_class.relacl; grantee oid 0 = PUBLIC).
+    jsonb_build_array('L1b catalog ACL: no grants to PUBLIC or anon; authenticated holds exactly SELECT', 'system',
+      'select 1/(case when (select count(*) from pg_class c cross join lateral aclexplode(coalesce(c.relacl, acldefault(''r'', c.relowner))) a
+                             where c.oid = ''public.admin_profiles''::regclass and a.grantee = 0) = 0
+                        and (select count(*) from pg_class c cross join lateral aclexplode(coalesce(c.relacl, acldefault(''r'', c.relowner))) a
+                             where c.oid = ''public.admin_profiles''::regclass and a.grantee = ''anon''::regrole) = 0
+                        and (select array_agg(a.privilege_type order by a.privilege_type)
+                               from pg_class c cross join lateral aclexplode(coalesce(c.relacl, acldefault(''r'', c.relowner))) a
+                              where c.oid = ''public.admin_profiles''::regclass and a.grantee = ''authenticated''::regrole) = array[''SELECT'']
+                   then 1 else 0 end)', 'ok'),
+    jsonb_build_array('L2 MAINTAIN removed from anon/authenticated on PostgreSQL 17+', 'system',
+      'select 1/(case when current_setting(''server_version_num'')::int < 170000 then 1
+                      when has_table_privilege(''anon'', ''public.admin_profiles'', ''MAINTAIN'') then 0
+                      when has_table_privilege(''authenticated'', ''public.admin_profiles'', ''MAINTAIN'') then 0
+                      else 1 end)', 'ok'),
+    jsonb_build_array('L3 signed-in users cannot truncate admin_profiles', 'super',
+      'truncate public.admin_profiles', '42501'),
+    jsonb_build_array('L4 visitors cannot truncate admin_profiles', 'anon',
+      'truncate public.admin_profiles', '42501')
   );
 
   -- ------------------------------------------------------------ run all cases

@@ -13,12 +13,17 @@
 -- Changes to existing objects:
 --   * public.admin_profiles: ADDS 7 columns (nullable or defaulted), 4 indexes,
 --     2 triggers and 1 CHECK constraint. Existing columns and constraints untouched.
---   * BACKFILLS status_detail/status_reason on rows with status = 'disabled'
---     (needed by the new CHECK constraint; logged in audit_logs).
+--   * BACKFILLS the new status_detail/status_reason columns on rows with
+--     status = 'disabled' (needed by the new CHECK constraint; logged in audit_logs).
+--     No existing role or status value is changed. Pending accounts that already
+--     carry a role (e.g. lead_learner / pending) are allowed and left untouched.
 --   * DROPS policy admin_profiles_update_super_admin, so every role/status change
 --     goes through the audited functions below.
---   * REVOKES direct INSERT/UPDATE/DELETE/TRUNCATE on admin_profiles from anon and
---     authenticated (the signup trigger and the functions below run as owner).
+--   * LEAST PRIVILEGE on admin_profiles: PUBLIC and anon get nothing; authenticated
+--     keeps SELECT only (rows still filtered by RLS). TRUNCATE, REFERENCES, TRIGGER
+--     and MAINTAIN (PostgreSQL 17+) are removed because RLS does not govern them.
+--     The signup trigger and the functions below run as the owner and are unaffected.
+--   * Does NOT touch public.subjects (its use is still being established).
 --
 -- NOT in Phase 1: chapter-level isolation. chapter_head permissions are defined in
 -- the matrix but grant access to nothing yet (no chapter tables exist). Phase 2 adds
@@ -482,47 +487,71 @@ create trigger admin_profiles_audit
   for each row execute function public.audit_row_change('admin_profile', 'id', 'role,status');
 
 -- Backfill: rows already disabled before Phase 1 get a status_detail (logged as "system").
+-- Never-approved accounts (role still 'pending') become 'rejected' so they can still be
+-- approved later; accounts that had a real role become 'deactivated' (reactivatable).
+-- Only the two new columns are written; role and status are not changed.
 select public.set_audit_context('account.status_detail_backfilled', 'Phase 1 migration: disabled before status tracking existed', null);
 update public.admin_profiles
-   set status_detail = 'deactivated',
+   set status_detail = case when role::text = 'pending' then 'rejected' else 'deactivated' end,
        status_reason = coalesce(status_reason, 'Disabled before Phase 1 (original reason not recorded)')
  where status::text = 'disabled' and status_detail is null;
 select public.set_audit_context(null, null, null);
 
--- Abort with a clear message if existing rows cannot satisfy the new constraint.
+-- Abort only on the one combination that would be unsafe: an ACTIVE account with no
+-- real role. A PENDING account may already carry a role (for example one assigned
+-- before approval existed); that role grants nothing until the account is approved,
+-- because every permission check also requires status = 'active'.
 do $$
 declare
-  v_bad_pending integer;
-  v_bad_active  integer;
+  v_bad_active integer;
 begin
-  select count(*) filter (where status::text = 'pending' and role::text <> 'pending'),
-         count(*) filter (where status::text = 'active'  and role::text =  'pending')
-    into v_bad_pending, v_bad_active
-    from public.admin_profiles;
-  if v_bad_pending + v_bad_active > 0 then
-    raise exception 'Phase 1 aborted: % pending account(s) have a non-pending role and % active account(s) have the pending role. Review them with supabase/audit/01_phase1_precheck.sql.',
-      v_bad_pending, v_bad_active;
+  select count(*) into v_bad_active
+    from public.admin_profiles
+   where status::text = 'active' and role::text = 'pending';
+  if v_bad_active > 0 then
+    raise exception 'Phase 1 aborted: % active account(s) have the pending role. Review them with supabase/audit/01_phase1_precheck.sql.',
+      v_bad_active;
   end if;
 end;
 $$;
 
 -- Valid combinations:
---   pending  → role = pending,  no status_detail
---   active   → role <> pending, no status_detail
+--   pending  → any role (pre-assigned or 'pending'), no status_detail; grants nothing
+--   active   → a real role (not 'pending'), no status_detail
 --   disabled → status_detail required (rejected | deactivated | suspended)
+--   any other status → rejected (fail closed; the existing status CHECK already
+--                      limits status to these three values)
 alter table public.admin_profiles drop constraint if exists admin_profiles_status_consistency;
 alter table public.admin_profiles add constraint admin_profiles_status_consistency check (
   case status::text
-    when 'pending'  then role::text = 'pending'  and status_detail is null
+    when 'pending'  then status_detail is null
     when 'active'   then role::text <> 'pending' and status_detail is null
     when 'disabled' then status_detail is not null
-    else true
+    else false
   end
 );
 
 -- All profile changes now go through the functions in section 6.
 drop policy if exists "admin_profiles_update_super_admin" on public.admin_profiles;
-revoke insert, update, delete, truncate on public.admin_profiles from anon, authenticated;
+
+-- Least-privilege table privileges (RLS still filters every row):
+--   PUBLIC / anon : nothing   (visitors never read profiles; sign-up goes through Supabase Auth)
+--   authenticated : SELECT    (own row; Super Admins see all — decided by the two SELECT policies)
+--   service_role  : unchanged (server-side only)
+-- TRUNCATE, REFERENCES, TRIGGER and MAINTAIN (17+) are not governed by RLS, so they
+-- are removed from the API roles explicitly. The signup trigger and the functions in
+-- section 6 run as the table owner and are unaffected.
+revoke all on public.admin_profiles from public;
+revoke all on public.admin_profiles from anon;
+revoke insert, update, delete, truncate, references, trigger on public.admin_profiles from authenticated;
+grant select on public.admin_profiles to authenticated;
+do $$
+begin
+  if current_setting('server_version_num')::int >= 170000 then
+    execute 'revoke maintain on public.admin_profiles from public, anon, authenticated';
+  end if;
+end;
+$$;
 
 -- =============================================================================
 -- 5. System settings
@@ -569,6 +598,9 @@ create trigger system_settings_audit
 -- =============================================================================
 
 -- Approve a pending (or rejected) registration and assign its role.
+-- The approver must always state the role explicitly (p_role). A role already on
+-- the account is never accepted implicitly: it may have been set before approval
+-- existed, or by a path the approver cannot vouch for.
 -- Requires a confirmed email address in Supabase Auth.
 create or replace function public.admin_approve_account(p_user_id uuid, p_role text, p_note text default null)
 returns public.admin_profiles
@@ -583,6 +615,9 @@ declare
 begin
   if p_user_id = v_actor then
     raise exception 'You cannot approve your own account' using errcode = '42501';
+  end if;
+  if nullif(btrim(coalesce(p_role, '')), '') is null then
+    raise exception 'Choose the role for this account' using errcode = '22023';
   end if;
   if not exists (select 1 from public.roles r where r.role = p_role and r.assignable) then
     raise exception 'Invalid role: %', p_role using errcode = '22023';
@@ -599,9 +634,9 @@ begin
   if not found then
     raise exception 'Account not found' using errcode = 'P0002';
   end if;
-  -- Pending registrations, and disabled accounts that never had a role (rejected).
+  -- Pending registrations, and registrations that were rejected (whatever role they carry).
   if not (v_target.status::text = 'pending'
-          or (v_target.status::text = 'disabled' and v_target.role::text = 'pending')) then
+          or (v_target.status::text = 'disabled' and v_target.status_detail = 'rejected')) then
     raise exception 'Only pending or rejected accounts can be approved (current status: %)', v_target.status
       using errcode = '22023';
   end if;
@@ -688,8 +723,10 @@ begin
   if not found then
     raise exception 'Account not found' using errcode = 'P0002';
   end if;
-  if v_target.role::text = 'pending' then
-    raise exception 'Approve this registration instead of changing its role' using errcode = '22023';
+  -- No role changes before approval: the role is chosen when the account is approved.
+  if v_target.status::text = 'pending' or v_target.role::text = 'pending'
+     or (v_target.status::text = 'disabled' and v_target.status_detail = 'rejected') then
+    raise exception 'This account has not been approved. Choose its role when approving it.' using errcode = '22023';
   end if;
   if v_target.role::text = p_role then
     return v_target; -- nothing to change, nothing to log

@@ -38,9 +38,11 @@ select jsonb_pretty(jsonb_build_object(
         from public.admin_profiles group by 1) s),
 
   'constraint_precheck', jsonb_build_object(
-    'disabled_rows (will be backfilled to status_detail=deactivated)',
-      (select count(*) from public.admin_profiles where status::text = 'disabled'),
-    'pending_status_with_non_pending_role (migration aborts if > 0)',
+    'disabled_rows_never_approved (will be backfilled to status_detail=rejected)',
+      (select count(*) from public.admin_profiles where status::text = 'disabled' and role::text = 'pending'),
+    'disabled_rows_with_role (will be backfilled to status_detail=deactivated)',
+      (select count(*) from public.admin_profiles where status::text = 'disabled' and role::text <> 'pending'),
+    'pending_status_with_a_role (allowed; grants nothing until approved)',
       (select count(*) from public.admin_profiles where status::text = 'pending' and role::text <> 'pending'),
     'active_status_with_pending_role (migration aborts if > 0)',
       (select count(*) from public.admin_profiles where status::text = 'active' and role::text = 'pending'),
